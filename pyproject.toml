@@ -1,0 +1,16 @@
+[project]
+name = "apple-music-listenbrainz-importer"
+version = "0.1.0"
+description = "import apple music listening history to listenbrainz"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "click>=8.3.1",
+    "pandas>=2.3.3",
+    "pylistenbrainz>=0.5.1",
+    "python-dateutil>=2.9.0.post0",
+    "rich>=14.2.0",
+]
+
+[project.scripts]
+apple-music-import = "apple_music_listenbrainz_importer.cli:cli"
