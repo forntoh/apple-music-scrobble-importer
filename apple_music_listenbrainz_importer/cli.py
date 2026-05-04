@@ -1,6 +1,7 @@
 """command line interface for apple music to listenbrainz importer."""
 
 import sys
+from collections import Counter
 from pathlib import Path
 
 import click
@@ -10,7 +11,10 @@ from rich.table import Table
 
 from .enricher import LibraryEnricher
 from .enricher_v2 import EnhancedLibraryEnricher
+from .favorites import FavoriteTracksParser
+from .feedback import ListenBrainzFeedbackSubmitter
 from .mapper import ListenMapper
+from .musicbrainz import MusicBrainzMatcher
 from .parser import AppleMusicParser
 from .submitter import ListenBrainzSubmitter
 
@@ -293,6 +297,176 @@ def analyze(csv_file: Path, no_filter: bool):
             )
 
         console.print(sample_table)
+
+
+@cli.command()
+@click.argument("favorites_csv", type=click.Path(exists=True, path_type=Path))
+def analyze_favorites(favorites_csv: Path):
+    """analyze Apple Music song favorites without importing."""
+    console.print(Panel.fit(
+        "[bold cyan]apple music favorites analyzer[/bold cyan]",
+        border_style="cyan"
+    ))
+
+    library_json = favorites_csv.parent / "Apple Music Library Tracks.json"
+    parser = FavoriteTracksParser(
+        favorites_csv_path=favorites_csv,
+        library_json_path=library_json if library_json.exists() else None,
+    )
+    favorites = parser.parse_song_favorites()
+
+    preference_counts = Counter(favorite["preference"] for favorite in favorites)
+    source_counts = Counter(favorite["metadata_source"] for favorite in favorites)
+
+    console.print("\n[bold]favorites summary:[/bold]")
+    summary_table = Table(show_header=False, box=None)
+    summary_table.add_row("song favorites:", f"{len(favorites):,}")
+    summary_table.add_row("likes:", f"{preference_counts.get('LIKE', 0):,}")
+    summary_table.add_row("dislikes:", f"{preference_counts.get('DISLIKE', 0):,}")
+    summary_table.add_row("library metadata matches:", f"{source_counts.get('library', 0):,}")
+    summary_table.add_row("description fallback matches:", f"{source_counts.get('item_description', 0):,}")
+    summary_table.add_row("unresolved metadata:", f"{source_counts.get('unresolved', 0):,}")
+    console.print(summary_table)
+
+    if favorites:
+        console.print("\n[bold]sample favorites (first 5):[/bold]")
+        sample_table = Table(show_header=True)
+        sample_table.add_column("preference", style="cyan")
+        sample_table.add_column("artist", style="yellow")
+        sample_table.add_column("track", style="green")
+        sample_table.add_column("album", style="blue")
+        sample_table.add_column("source", style="magenta")
+
+        for favorite in favorites[:5]:
+            sample_table.add_row(
+                favorite.get("preference", "")[:10],
+                str(favorite.get("artist_name") or "-")[:30],
+                str(favorite.get("track_name") or favorite.get("item_description") or "-")[:40],
+                str(favorite.get("release_name") or "-")[:30],
+                favorite.get("metadata_source", "-")[:20],
+            )
+
+        console.print(sample_table)
+
+
+@cli.command()
+@click.argument("favorites_csv", type=click.Path(exists=True, path_type=Path))
+@click.option(
+    "--token",
+    "-t",
+    envvar="LISTENBRAINZ_TOKEN",
+    required=True,
+    help="listenbrainz user token (or set LISTENBRAINZ_TOKEN env var)",
+)
+@click.option(
+    "--dry-run",
+    "-d",
+    is_flag=True,
+    help="parse and resolve favorites without submitting feedback",
+)
+@click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    help="skip confirmation prompt",
+)
+def import_favorites(favorites_csv: Path, token: str, dry_run: bool, yes: bool):
+    """import Apple Music song favorites as ListenBrainz feedback."""
+    console.print(Panel.fit(
+        "[bold cyan]apple music favorites → listenbrainz[/bold cyan]",
+        border_style="cyan"
+    ))
+
+    console.print("\n[bold]step 1/4:[/bold] parsing favorites csv")
+    library_json = favorites_csv.parent / "Apple Music Library Tracks.json"
+    parser = FavoriteTracksParser(
+        favorites_csv_path=favorites_csv,
+        library_json_path=library_json if library_json.exists() else None,
+    )
+
+    try:
+        favorites = parser.parse_song_favorites()
+    except Exception as e:
+        console.print(f"[red]error parsing favorites csv: {e}[/red]")
+        sys.exit(1)
+
+    if not favorites:
+        console.print("[yellow]no song favorites found[/yellow]")
+        sys.exit(0)
+
+    console.print("\n[bold]step 2/4:[/bold] resolving musicbrainz recordings")
+    cache_path = favorites_csv.parent / ".apple-music-favorites-musicbrainz-cache.json"
+    matcher = MusicBrainzMatcher(cache_path=cache_path)
+    console.print(f"[cyan]using match cache:[/cyan] {cache_path}")
+
+    try:
+        favorites = matcher.resolve_favorites(favorites)
+    except Exception as e:
+        console.print(f"[red]error resolving recordings: {e}[/red]")
+        sys.exit(1)
+
+    match_counts = Counter(favorite["match_status"] for favorite in favorites)
+    preference_counts = Counter(favorite["preference"] for favorite in favorites)
+    metadata_counts = Counter(favorite["metadata_source"] for favorite in favorites)
+
+    console.print("\n[bold]summary:[/bold]")
+    summary_table = Table(show_header=False, box=None)
+    summary_table.add_row("song favorites:", f"{len(favorites):,}")
+    summary_table.add_row("likes:", f"{preference_counts.get('LIKE', 0):,}")
+    summary_table.add_row("dislikes:", f"{preference_counts.get('DISLIKE', 0):,}")
+    summary_table.add_row("library metadata matches:", f"{metadata_counts.get('library', 0):,}")
+    summary_table.add_row("description fallback matches:", f"{metadata_counts.get('item_description', 0):,}")
+    summary_table.add_row("ready to submit:", f"{match_counts.get('matched', 0):,}")
+    summary_table.add_row("ambiguous matches:", f"{match_counts.get('ambiguous', 0):,}")
+    summary_table.add_row("no matches:", f"{match_counts.get('no_match', 0):,}")
+    summary_table.add_row("unresolved metadata:", f"{match_counts.get('unresolved_metadata', 0):,}")
+    console.print(summary_table)
+
+    console.print("\n[bold]step 3/4:[/bold] validating listenbrainz token")
+    submitter = ListenBrainzFeedbackSubmitter(token, dry_run=dry_run)
+    if not submitter.validate_token():
+        console.print("[red]invalid token. exiting.[/red]")
+        sys.exit(1)
+
+    console.print("\n[bold]step 4/4:[/bold] submitting favorites")
+    if dry_run:
+        console.print("[cyan]dry run mode - no feedback will be submitted[/cyan]")
+
+    matched_count = match_counts.get("matched", 0)
+    if matched_count == 0:
+        console.print("[yellow]no favorites were matched confidently enough to submit[/yellow]")
+        sys.exit(0)
+
+    if not dry_run and not yes:
+        if not click.confirm(f"\nsubmit feedback for {matched_count:,} favorites to listenbrainz?"):
+            console.print("[yellow]cancelled by user[/yellow]")
+            sys.exit(0)
+
+    try:
+        successful, failed = submitter.submit_feedback(favorites)
+
+        console.print("\n[bold green]✓ favorites import complete![/bold green]")
+        results_table = Table(show_header=False, box=None)
+        results_table.add_row("successfully submitted:", f"[green]{successful:,}[/green]")
+        if failed > 0:
+            results_table.add_row("failed:", f"[red]{failed:,}[/red]")
+        if match_counts.get("ambiguous", 0) > 0:
+            results_table.add_row("skipped ambiguous:", f"[yellow]{match_counts['ambiguous']:,}[/yellow]")
+        if match_counts.get("no_match", 0) > 0:
+            results_table.add_row("skipped no match:", f"[yellow]{match_counts['no_match']:,}[/yellow]")
+        if match_counts.get("unresolved_metadata", 0) > 0:
+            results_table.add_row(
+                "skipped unresolved metadata:",
+                f"[yellow]{match_counts['unresolved_metadata']:,}[/yellow]",
+            )
+        console.print(results_table)
+
+    except KeyboardInterrupt:
+        console.print("\n[yellow]interrupted by user[/yellow]")
+        sys.exit(1)
+    except Exception as e:
+        console.print(f"\n[red]error during feedback submission: {e}[/red]")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

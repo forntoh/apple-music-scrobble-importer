@@ -9,6 +9,7 @@ dependencies = [
     "pandas>=2.3.3",
     "pylistenbrainz>=0.5.1",
     "python-dateutil>=2.9.0.post0",
+    "requests>=2.32.0",
     "rich>=14.2.0",
 ]
 
