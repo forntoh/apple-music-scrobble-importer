@@ -1,6 +1,7 @@
 """submitter for sending listens to listenbrainz."""
 
 import time
+from datetime import datetime, UTC
 from typing import Any
 
 import pylistenbrainz
@@ -113,12 +114,11 @@ class ListenBrainzSubmitter:
                 )
 
                 for i, batch in enumerate(batches):
-                    success = self._submit_batch(batch, i + 1, len(batches))
-
-                    if success:
-                        successful += len(batch)
-                    else:
-                        failed += len(batch)
+                    batch_successful, batch_failed = self._submit_batch(
+                        batch, i + 1, len(batches)
+                    )
+                    successful += batch_successful
+                    failed += batch_failed
 
                     progress.update(task, advance=1)
 
@@ -127,12 +127,11 @@ class ListenBrainzSubmitter:
                         time.sleep(self.RATE_LIMIT_DELAY)
         else:
             for i, batch in enumerate(batches):
-                success = self._submit_batch(batch, i + 1, len(batches))
-
-                if success:
-                    successful += len(batch)
-                else:
-                    failed += len(batch)
+                batch_successful, batch_failed = self._submit_batch(
+                    batch, i + 1, len(batches)
+                )
+                successful += batch_successful
+                failed += batch_failed
 
                 # rate limiting
                 if i < len(batches) - 1:
@@ -148,7 +147,7 @@ class ListenBrainzSubmitter:
         batch: list[dict[str, Any]],
         batch_num: int,
         total_batches: int
-    ) -> bool:
+    ) -> tuple[int, int]:
         """submit a single batch of listens with retry logic.
 
         args:
@@ -157,7 +156,7 @@ class ListenBrainzSubmitter:
             total_batches: total number of batches
 
         returns:
-            true if successful
+            tuple of (successful_count, failed_count)
         """
         # convert dict listens to Listen objects
         listen_objects = []
@@ -177,23 +176,23 @@ class ListenBrainzSubmitter:
                 # pylistenbrainz expects submit_multiple_listens for historical data
                 if self.client:
                     self.client.submit_multiple_listens(listen_objects)
-                return True
+                return (len(batch), 0)
 
             except InvalidSubmitListensPayloadException as e:
-                # data validation error - don't retry
-                console.print(
-                    f"[red]batch {batch_num}/{total_batches} failed: "
-                    f"invalid payload: {e}[/red]"
+                return self._recover_failed_batch(
+                    batch,
+                    batch_num,
+                    total_batches,
+                    f"invalid payload: {self._format_exception(e)}",
                 )
-                return False
 
             except ListenBrainzAPIException as e:
-                # api error - don't retry (likely rate limit or auth issue)
-                console.print(
-                    f"[red]batch {batch_num}/{total_batches} failed: "
-                    f"api error: {e}[/red]"
+                return self._recover_failed_batch(
+                    batch,
+                    batch_num,
+                    total_batches,
+                    f"api error: {self._format_exception(e)}",
                 )
-                return False
 
             except Exception as e:
                 # network error or unexpected error - retry
@@ -218,9 +217,77 @@ class ListenBrainzSubmitter:
                         f"[red]batch {batch_num}/{total_batches} failed: "
                         f"unexpected error: {e}[/red]"
                     )
-                    return False
+                    return (0, len(batch))
 
-        return False
+        return (0, len(batch))
+
+    def _recover_failed_batch(
+        self,
+        batch: list[dict[str, Any]],
+        batch_num: int,
+        total_batches: int,
+        reason: str,
+    ) -> tuple[int, int]:
+        """Recover from a rejected batch by isolating the bad listen(s)."""
+        if len(batch) == 1:
+            console.print(
+                f"[red]batch {batch_num}/{total_batches} failed for a single listen: "
+                f"{reason}[/red]"
+            )
+            console.print(
+                f"[red]failed listen details: {self._describe_listen(batch[0])}[/red]"
+            )
+            return (0, 1)
+
+        console.print(
+            f"[yellow]batch {batch_num}/{total_batches} rejected ({len(batch)} listens): "
+            f"{reason}[/yellow]"
+        )
+        console.print(
+            "[yellow]splitting batch to isolate invalid listens and retry the rest[/yellow]"
+        )
+
+        midpoint = len(batch) // 2
+        first_half = batch[:midpoint]
+        second_half = batch[midpoint:]
+
+        first_successful, first_failed = self._submit_batch(
+            first_half,
+            batch_num,
+            total_batches,
+        )
+        second_successful, second_failed = self._submit_batch(
+            second_half,
+            batch_num,
+            total_batches,
+        )
+
+        return (
+            first_successful + second_successful,
+            first_failed + second_failed,
+        )
+
+    @staticmethod
+    def _format_exception(error: Exception) -> str:
+        """Extract the most useful human-readable error message available."""
+        if getattr(error, "args", None):
+            parts = [str(arg).strip() for arg in error.args if str(arg).strip()]
+            if parts:
+                return " | ".join(parts)
+        return str(error) or error.__class__.__name__
+
+    @staticmethod
+    def _describe_listen(listen: dict[str, Any]) -> str:
+        """Format a failed listen for debugging output."""
+        metadata = listen.get("track_metadata", {})
+        timestamp = datetime.fromtimestamp(listen["listened_at"], UTC).isoformat()
+        artist = metadata.get("artist_name", "Unknown Artist")
+        track = metadata.get("track_name", "Unknown Track")
+        album = metadata.get("release_name") or "Unknown Album"
+        return (
+            f"timestamp={timestamp}, artist={artist!r}, "
+            f"track={track!r}, album={album!r}"
+        )
 
     def get_stats(self) -> dict[str, int]:
         """get submission statistics.
